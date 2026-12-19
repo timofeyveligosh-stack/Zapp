@@ -1,19 +1,21 @@
-name: Zapp v0.2 Android APK
+name: Zapp v0.3 Android APK with SpoofDPI
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
+    paths:
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build Zapp APK
+    name: Build Zapp v0.3
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
       - name: Checkout
@@ -25,59 +27,119 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Configure Android SDK
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Prepare Android SDK
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
 
-          echo "Using Android SDK: $SDK"
+          MANAGER="$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager \
+            | sort -V | tail -n 1)"
 
-          if [ ! -d "$SDK" ]; then
-            echo "Android SDK directory not found"
-            exit 1
-          fi
-
-          MANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
-
-          if [ -z "$MANAGER" ]; then
-            echo "sdkmanager not found"
-            exit 1
-          fi
+          test -n "$MANAGER"
 
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "SDKMANAGER=$MANAGER" >> "$GITHUB_ENV"
 
-          echo "$(dirname "$MANAGER")" >> "$GITHUB_PATH"
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-
-          echo "SDK manager: $MANAGER"
-
-          "$MANAGER" --version
-
-      - name: Install Android 16 components
-        shell: bash
-        run: |
-          set -e
-
-          if [ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" ]; then
-            "$SDKMANAGER" "platforms;android-36"
+          if [ ! -f "$SDK/platforms/android-36/android.jar" ]; then
+            "$MANAGER" "platforms;android-36"
           fi
 
-          if [ ! -d "$ANDROID_HOME/build-tools/36.0.0" ]; then
-            "$SDKMANAGER" "build-tools;36.0.0"
-          fi
-
-          if [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
-            "$SDKMANAGER" "build-tools;35.0.0"
+          if [ ! -d "$SDK/build-tools/36.0.0" ]; then
+            "$MANAGER" "build-tools;36.0.0"
           fi
 
           echo "Android SDK ready"
 
-          ls "$ANDROID_HOME/platforms"
-          ls "$ANDROID_HOME/build-tools"
+      - name: Install Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK_VERSION="28.2.13676358"
+          NDK_DIR="$ANDROID_HOME/ndk/$NDK_VERSION"
+
+          if [ ! -d "$NDK_DIR" ]; then
+            "$SDKMANAGER" "ndk;$NDK_VERSION"
+          fi
+
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          test -x "$TOOLCHAIN/aarch64-linux-android26-clang"
+
+          echo "ZAPP_NDK=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+
+          echo "NDK ready"
+
+      - name: Download and compile SpoofDPI v1.8.2 for ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TAG="v1.8.2"
+
+          git clone \
+            --depth 1 \
+            --branch "$TAG" \
+            https://github.com/xvzc/SpoofDPI.git \
+            "$RUNNER_TEMP/spoofdpi"
+
+          cd "$RUNNER_TEMP/spoofdpi"
+
+          echo "SPOOF_VERSION=$TAG" >> "$GITHUB_ENV"
+
+          export GOOS=android
+          export GOARCH=arm64
+          export CGO_ENABLED=1
+          export CC="$TOOLCHAIN/aarch64-linux-android26-clang"
+          export CXX="$TOOLCHAIN/aarch64-linux-android26-clang++"
+
+          go mod download
+          go mod verify
+
+          PACKAGE="$(go list -f \
+            '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' \
+            ./... | sed '/^$/d' | grep -iE '(^|/)spoofdpi$' \
+            | head -n 1 || true)"
+
+          if [ -z "$PACKAGE" ]; then
+            PACKAGE="$(go list -f \
+              '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' \
+              ./... | sed '/^$/d' | head -n 1)"
+          fi
+
+          echo "Building: $PACKAGE"
+
+          mkdir -p "$GITHUB_WORKSPACE/engine"
+
+          go build \
+            -buildmode=pie \
+            -trimpath \
+            -ldflags="-s -w -linkmode external -extldflags=-Wl,-z,max-page-size=16384" \
+            -o "$GITHUB_WORKSPACE/engine/libspoofdpi.so" \
+            "$PACKAGE"
+
+          chmod 755 "$GITHUB_WORKSPACE/engine/libspoofdpi.so"
+
+          file "$GITHUB_WORKSPACE/engine/libspoofdpi.so"
+
+          readelf -h "$GITHUB_WORKSPACE/engine/libspoofdpi.so" \
+            | grep AArch64
+
+          ls -lh "$GITHUB_WORKSPACE/engine/libspoofdpi.so"
+
+          echo "$TAG" \
+            > "$GITHUB_WORKSPACE/engine/version.txt"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -85,14 +147,19 @@ jobs:
           gradle-version: '8.13'
           cache-disabled: true
 
-      - name: Create Android project
+      - name: Create Zapp v0.3 project
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           mkdir -p app/src/main/java/com/zapp/mobile
+          mkdir -p app/src/main/jniLibs/arm64-v8a
           mkdir -p app/src/main/res/values
-          mkdir -p app/src/main/res/drawable
+
+          cp engine/libspoofdpi.so \
+            app/src/main/jniLibs/arm64-v8a/libspoofdpi.so
+
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libspoofdpi.so
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -102,28 +169,25 @@ jobs:
                   gradlePluginPortal()
               }
           }
-
           dependencyResolutionManagement {
               repositories {
                   google()
                   mavenCentral()
               }
           }
-
           rootProject.name = "Zapp"
           include ":app"
-          EOF
-
-          cat > gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          org.gradle.daemon=false
-          android.useAndroidX=true
           EOF
 
           cat > build.gradle <<'EOF'
           plugins {
               id 'com.android.application' version '8.11.1' apply false
           }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          org.gradle.daemon=false
           EOF
 
           cat > app/build.gradle <<'EOF'
@@ -139,17 +203,18 @@ jobs:
                   applicationId "com.zapp.mobile"
                   minSdk 26
                   targetSdk 36
-                  versionCode 2
-                  versionName "0.2"
+                  versionCode 3
+                  versionName "0.3"
+
+                  ndk {
+                      abiFilters 'arm64-v8a'
+                  }
               }
 
-              buildTypes {
-                  debug {
-                      debuggable true
-                  }
-
-                  release {
-                      minifyEnabled false
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                      keepDebugSymbols += ['**/libspoofdpi.so']
                   }
               }
 
@@ -166,29 +231,11 @@ jobs:
                   parent="@android:style/Theme.Material.NoActionBar">
                   <item name="android:windowBackground">#0D0B16</item>
                   <item name="android:colorAccent">#9772FF</item>
-                  <item name="android:fontFamily">sans</item>
-                  <item name="android:navigationBarColor">#0D0B16</item>
-                  <item name="android:statusBarColor">#0D0B16</item>
                   <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:statusBarColor">#0D0B16</item>
+                  <item name="android:navigationBarColor">#0D0B16</item>
               </style>
           </resources>
-          EOF
-
-          cat > app/src/main/res/drawable/icon.xml <<'EOF'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="108dp"
-              android:height="108dp"
-              android:viewportWidth="108"
-              android:viewportHeight="108">
-
-              <path
-                  android:fillColor="#171126"
-                  android:pathData="M0,0H108V108H0Z"/>
-
-              <path
-                  android:fillColor="#A47AFF"
-                  android:pathData="M60,13L25,61L49,61L42,95L84,43L59,43Z"/>
-          </vector>
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -198,10 +245,9 @@ jobs:
 
               <application
                   android:label="Zapp"
-                  android:icon="@drawable/icon"
-                  android:theme="@style/AppTheme"
                   android:allowBackup="false"
-                  android:usesCleartextTraffic="false">
+                  android:usesCleartextTraffic="false"
+                  android:theme="@style/AppTheme">
 
                   <activity
                       android:name=".MainActivity"
@@ -219,7 +265,7 @@ jobs:
           </manifest>
           EOF
 
-      - name: Create Zapp application
+      - name: Create Zapp v0.3 application
         shell: bash
         run: |
           cat > app/src/main/java/com/zapp/mobile/MainActivity.java <<'EOF'
@@ -227,14 +273,14 @@ jobs:
 
           import android.app.Activity;
           import android.app.AlertDialog;
-          import android.os.Bundle;
-          import android.os.Build;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.SharedPreferences;
           import android.graphics.Color;
           import android.graphics.Typeface;
           import android.graphics.drawable.GradientDrawable;
-          import android.content.Intent;
-          import android.content.SharedPreferences;
-          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
           import android.view.Gravity;
           import android.view.View;
           import android.view.WindowInsets;
@@ -246,52 +292,52 @@ jobs:
           import android.widget.Toast;
 
           import java.io.ByteArrayOutputStream;
-          import java.io.InputStream;
-          import java.io.IOException;
-          import java.net.URL;
-          import java.net.HttpURLConnection;
+          import java.io.File;
+          import java.io.FileInputStream;
           import java.nio.charset.StandardCharsets;
-          import java.nio.charset.Charset;
-          import java.nio.ByteBuffer;
+          import java.util.Locale;
           import java.util.concurrent.ExecutorService;
           import java.util.concurrent.Executors;
-
-          import org.json.JSONObject;
+          import java.util.concurrent.TimeUnit;
 
           public class MainActivity extends Activity {
 
-              private final int BG = Color.parseColor("#0D0B16");
-              private final int CARD = Color.parseColor("#211B32");
-              private final int PURPLE = Color.parseColor("#8055E7");
-              private final int LIGHT = Color.parseColor("#C9B5FF");
-              private final int GREY = Color.parseColor("#AAA4BF");
-              private final int WHITE = Color.WHITE;
+              private static final int BG = Color.parseColor("#0D0B16");
+              private static final int CARD = Color.parseColor("#211B32");
+              private static final int PURPLE = Color.parseColor("#8055E7");
+              private static final int LIGHT = Color.parseColor("#C9B5FF");
+              private static final int GREY = Color.parseColor("#AAA4BF");
+              private static final int GREEN = Color.parseColor("#65E7AB");
+              private static final int RED = Color.parseColor("#FF808E");
+              private static final int WHITE = Color.WHITE;
 
               private LinearLayout root;
               private TextView status;
-              private TextView profile;
-              private TextView version;
+              private TextView engineInfo;
+              private TextView log;
               private EditText editor;
-              private EditText telegram;
-
+              private EditText vpnField;
+              private TextView vpnStatus;
               private SharedPreferences prefs;
-
               private String current = "alt14";
-
+              private File engine;
+              private volatile Process running;
               private final ExecutorService worker =
-                  Executors.newSingleThreadExecutor();
-
-              private static final String REPO =
-                  "Flowseal/zapret-discord-youtube";
+                      Executors.newSingleThreadExecutor();
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
 
-                  prefs = getSharedPreferences(
-                      "zapp_settings",
-                      MODE_PRIVATE
+                  prefs = getSharedPreferences("zapp", MODE_PRIVATE);
+
+                  engine = new File(
+                      getApplicationInfo().nativeLibraryDir,
+                      "libspoofdpi.so"
                   );
+
+                  engine.setReadable(true);
+                  engine.setExecutable(true);
 
                   ScrollView scroll = new ScrollView(this);
                   scroll.setBackgroundColor(BG);
@@ -299,753 +345,246 @@ jobs:
 
                   root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
-                  root.setPadding(dp(20),dp(24),dp(20),dp(40));
-
+                  root.setPadding(dp(20), dp(26), dp(20), dp(44));
                   scroll.addView(root);
 
                   if (Build.VERSION.SDK_INT >= 30) {
-                      scroll.setOnApplyWindowInsetsListener((v,i) -> {
-                          android.graphics.Insets b =
-                              i.getInsets(
+                      scroll.setOnApplyWindowInsetsListener((v, i) -> {
+                          android.graphics.Insets b = i.getInsets(
                                   WindowInsets.Type.systemBars()
                                   | WindowInsets.Type.displayCutout()
-                                  | WindowInsets.Type.ime()
-                              );
-
-                          v.setPadding(
-                              b.left,b.top,b.right,b.bottom
-                          );
-
+                                  | WindowInsets.Type.ime());
+                          v.setPadding(b.left, b.top, b.right, b.bottom);
                           return i;
                       });
                   }
 
                   setContentView(scroll);
 
-                  title("⚡ Zapp",36);
-
-                  text(
-                      Build.MANUFACTURER + " " + Build.MODEL,
-                      15,GREY
-                  );
-
-                  text(
-                      "Android " + Build.VERSION.RELEASE
-                      + " • Версия 0.2",
-                      14,GREY
-                  );
-
-                  gap(24);
-
-                  TextView logo = text("⚡",54,LIGHT);
-                  logo.setGravity(Gravity.CENTER);
-                  logo.setBackground(background(CARD,30));
-                  logo.setPadding(0,dp(24),0,dp(24));
-
-                  gap(10);
-
-                  status = text(
-                      "Менеджер конфигураций готов",
-                      17,LIGHT
-                  );
-
-                  status.setGravity(Gravity.CENTER);
-
-                  TextView info = text(
-                      "Сетевой движок пока не подключён",
-                      13,GREY
-                  );
-
-                  info.setGravity(Gravity.CENTER);
-
-                  gap(22);
-
-                  title("Обновления",23);
-
-                  version = text(
-                      "Версия Flowseal: "
-                      + prefs.getString("version","не определена"),
-                      15,GREY
-                  );
-
-                  button(
-                      "Проверить обновления",
-                      v -> checkRelease()
-                  );
-
-                  button(
-                      "Загрузить ALT14 и service.bat",
-                      v -> confirmDownload()
-                  );
-
-                  gap(22);
-
-                  title("Профили Zapret",23);
-
-                  profile = text(
-                      "Выбран General (ALT14)",
-                      16,LIGHT
-                  );
-
-                  button(
-                      "⚡  General (ALT14)",
-                      v -> selectProfile("alt14")
-                  );
-
-                  button(
-                      "⚙  service.bat",
-                      v -> selectProfile("service")
-                  );
-
-                  gap(14);
-
-                  title("Редактор конфигурации",21);
-
-                  text(
-                      "Редактирование текстовых файлов. "
-                      + "Windows-команды не запускаются.",
-                      13,GREY
-                  );
-
-                  editor = input(
-                      "Загрузите конфигурацию или вставьте текст"
-                  );
-
-                  editor.setTypeface(Typeface.MONOSPACE);
-                  editor.setTextSize(13);
-                  editor.setMinLines(9);
-                  editor.setMaxLines(17);
-                  editor.setGravity(Gravity.TOP | Gravity.START);
-
-                  editor.setText(
-                      prefs.getString("alt14","")
-                  );
-
-                  button(
-                      "Сохранить изменения",
-                      v -> {
-                          save();
-                          message("Настройки сохранены");
-                      }
-                  );
-
-                  button(
-                      "Восстановить резервную копию",
-                      v -> restore()
-                  );
-
-                  gap(24);
-
-                  title("Telegram",23);
-
-                  text(
-                      "Открытие пользовательской ссылки "
-                      + "MTProto или SOCKS5 в Telegram.",
-                      14,GREY
-                  );
-
-                  telegram = input(
-                      "Вставьте ссылку прокси"
-                  );
-
-                  telegram.setSingleLine(true);
-                  telegram.setSaveEnabled(false);
-
-                  button(
-                      "Открыть в Telegram",
-                      v -> openTelegram()
-                  );
-
-                  button(
-                      "Очистить поле",
-                      v -> telegram.setText("")
-                  );
-
-                  gap(22);
-
-                  title("Настройки",23);
-
-                  button(
-                      "Открыть настройки приложения",
-                      v -> {
-                          Intent i = new Intent(
-                              android.provider.Settings
-                                  .ACTION_APPLICATION_DETAILS_SETTINGS
-                          );
-
-                          i.setData(
-                              Uri.parse("package:" + getPackageName())
-                          );
-
-                          startActivity(i);
-                      }
-                  );
-
-                  button(
-                      "О проекте Zapp",
-                      v -> about()
-                  );
-
+                  title("⚡ Zapp", 36);
+                  text(Build.MANUFACTURER + " " + Build.MODEL, 15, GREY);
+                  text("Android " + Build.VERSION.RELEASE
+                          + " • Версия 0.3", 14, LIGHT);
                   gap(20);
 
-                  TextView footer = text(
-                      "Zapp 0.2 • Android",
-                      13,GREY
+                  TextView logo = text("⚡", 52, LIGHT);
+                  logo.setGravity(Gravity.CENTER);
+                  logo.setBackground(shape(CARD, 30));
+                  logo.setPadding(0, dp(26), 0, dp(26));
+                  gap(10);
+
+                  status = text("Готово к работе", 18, LIGHT);
+                  status.setGravity(Gravity.CENTER);
+                  gap(20);
+
+                  title("Сетевой движок", 22);
+                  engineInfo = text(engineStatus(), 15, GREY);
+                  button("▶ Проверить запуск SpoofDPI", v -> runEngineTest());
+                  gap(8);
+                  log = text("Журнал пуст.", 13, LIGHT);
+                  log.setTypeface(Typeface.MONOSPACE);
+                  log.setTextIsSelectable(true);
+                  log.setBackground(shape(CARD, 16));
+                  log.setPadding(dp(12), dp(14), dp(12), dp(14));
+                  gap(14);
+
+                  title("VPN-подписка", 22);
+                  text("Вставьте ссылку https:// из вашей подписки:", 14, GREY);
+                  vpnField = input("https://...");
+                  vpnField.setSingleLine(true);
+                  vpnField.setText(prefs.getString("vpn_url", ""));
+                  vpnStatus = text(
+                      prefs.getString("vpn_url", "").isEmpty()
+                      ? "Подписка не добавлена"
+                      : "Подписка сохранена (подключение появится в следующей версии)",
+                      13,
+                      prefs.getString("vpn_url", "").isEmpty() ? GREY : GREEN
                   );
+                  button("Сохранить подписку", v -> {
+                      String url = vpnField.getText().toString().trim();
+                      if (!url.startsWith("https://")) {
+                          message("Ссылка должна начинаться с https://");
+                          return;
+                      }
+                      prefs.edit().putString("vpn_url", url).apply();
+                      vpnStatus.setText("Подписка сохранена");
+                      vpnStatus.setTextColor(GREEN);
+                      message("Сохранено");
+                  });
+                  gap(14);
 
-                  footer.setGravity(Gravity.CENTER);
+                  title("Профили Zapret", 22);
+                  button("⚡ General (ALT14)", v -> select("alt14"));
+                  button("⚙ service.bat", v -> select("service"));
+                  gap(10);
+
+                  title("Редактор конфигурации", 21);
+                  editor = input("Содержимое файла");
+                  editor.setTypeface(Typeface.MONOSPACE);
+                  editor.setTextSize(13);
+                  editor.setMinLines(8);
+                  editor.setMaxLines(15);
+                  editor.setGravity(Gravity.TOP | Gravity.START);
+                  editor.setText(prefs.getString(current, ""));
+                  button("Сохранить изменения", v -> {
+                      save();
+                      message("Сохранено");
+                  });
+                  gap(16);
+
+                  title("О приложении", 20);
+                  text("Zapp 0.3 • SpoofDPI v1.8.2 встроен", 14, LIGHT);
+                  text("Без ROOT. Без рекламы. Один APK.", 13, GREY);
+                  text("Полный перехват трафика (YouTube/Telegram) — следующий этап разработки.", 13, GREY);
               }
 
-              private void about() {
-                  new AlertDialog.Builder(this)
-                      .setTitle("Zapp v0.2")
-                      .setMessage(
-                          "Менеджер конфигураций Zapret.\n\n"
-                          + "Поддерживается просмотр и изменение "
-                          + "ALT14 и service.bat.\n\n"
-                          + "Сетевой движок Android "
-                          + "в эту версию не входит.\n\n"
-                          + "ROOT не требуется."
-                      )
-                      .setPositiveButton("Понятно",null)
-                      .show();
+              private String engineStatus() {
+                  if (!engine.isFile())
+                      return "Движок: НЕ НАЙДЕН";
+                  return String.format(Locale.US,
+                      "SpoofDPI v1.8.2 • ARM64 • %.1f МБ • внутри APK: да",
+                      engine.length() / 1048576.0);
               }
 
-              private void confirmDownload() {
-                  new AlertDialog.Builder(this)
-                      .setTitle("Загрузка конфигураций")
-                      .setMessage(
-                          "Загрузить доступные файлы "
-                          + "из последнего релиза Flowseal?\n\n"
-                          + "Предыдущие данные будут сохранены "
-                          + "в резервной копии."
-                      )
-                      .setPositiveButton(
-                          "Загрузить",
-                          (d,w) -> downloadProfiles()
-                      )
-                      .setNegativeButton("Отмена",null)
-                      .show();
+              private void runEngineTest() {
+                  status.setText("Проверка движка…");
+                  status.setTextColor(LIGHT);
+                  log.setText("Запуск…");
+                  worker.execute(() -> {
+                      StringBuilder out = new StringBuilder();
+                      boolean ok = false;
+                      File tmp = new File(getCacheDir(), "engine.log");
+                      try {
+                          if (!engine.isFile())
+                              throw new Exception("libspoofdpi.so не найден");
+                          if (!engine.canExecute())
+                              throw new Exception("нет права на запуск");
+                          ProcessBuilder pb = new ProcessBuilder(
+                                  engine.getAbsolutePath(), "--help");
+                          pb.directory(getCacheDir());
+                          pb.redirectErrorStream(true);
+                          pb.redirectOutput(tmp);
+                          running = pb.start();
+                          out.append("Процесс запущен: да\n");
+                          boolean done = running.waitFor(10, TimeUnit.SECONDS);
+                          if (!done) {
+                              running.destroyForcibly();
+                              running.waitFor(2, TimeUnit.SECONDS);
+                              out.append("Таймаут 10 сек\n");
+                          } else {
+                              int code = running.exitValue();
+                              out.append("Exit code: ").append(code).append('\n');
+                              String res = read(tmp);
+                              out.append("\nВывод движка:\n").append(res);
+                              ok = code == 0 && res.toLowerCase(Locale.ROOT).contains("spoofdpi");
+                          }
+                      } catch (Exception e) {
+                          out.append("\nОШИБКА: ").append(e.getMessage());
+                      } finally {
+                          Process p = running;
+                          if (p != null && p.isAlive()) p.destroyForcibly();
+                          running = null;
+                          tmp.delete();
+                      }
+                      final boolean success = ok;
+                      final String result = out.toString();
+                      runOnUiThread(() -> {
+                          if (isDestroyed()) return;
+                          status.setText(success ? "✅ Движок запустился" : "❌ Ошибка — см. журнал");
+                          status.setTextColor(success ? GREEN : RED);
+                          log.setText(result);
+                      });
+                  });
+              }
+
+              private String read(File f) throws Exception {
+                  if (!f.isFile()) return "";
+                  try (FileInputStream in = new FileInputStream(f);
+                       ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                      byte[] b = new byte[4096];
+                      int n;
+                      while (out.size() < 32768 && (n = in.read(b, 0,
+                              Math.min(b.length, 32768 - out.size()))) != -1)
+                          out.write(b, 0, n);
+                      return new String(out.toByteArray(), StandardCharsets.UTF_8);
+                  }
+              }
+
+              private void select(String key) {
+                  save();
+                  current = key;
+                  editor.setText(prefs.getString(key, ""));
+                  message(key.equals("alt14") ? "Открыт ALT14" : "Открыт service.bat");
               }
 
               private void save() {
-                  if (editor == null) return;
-
-                  String value = editor.getText().toString();
-                  String previous = prefs.getString(current,"");
-
-                  if (!value.equals(previous)) {
-                      SharedPreferences.Editor change =
-                          prefs.edit();
-
-                      if (!previous.isEmpty()) {
-                          change.putString(
-                              "backup_" + current,
-                              previous
-                          );
-                      }
-
-                      change.putString(current,value);
-                      change.apply();
-                  }
+                  if (editor != null)
+                      prefs.edit().putString(current,
+                              editor.getText().toString()).apply();
               }
 
-              private void restore() {
-                  String old = prefs.getString(
-                      "backup_" + current,
-                      null
-                  );
-
-                  if (old == null) {
-                      message("Резервной копии пока нет");
-                      return;
-                  }
-
-                  editor.setText(old);
-                  save();
-                  message("Конфигурация восстановлена");
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
               }
 
-              private void selectProfile(String key) {
-                  save();
-
-                  current = key;
-
-                  editor.setText(
-                      prefs.getString(current,"")
-                  );
-
-                  profile.setText(
-                      key.equals("alt14")
-                      ? "Выбран General (ALT14)"
-                      : "Выбран service.bat"
-                  );
-
-                  editor.setSelection(0);
-
-                  message(
-                      key.equals("alt14")
-                      ? "Открыт ALT14"
-                      : "Открыт service.bat"
-                  );
+              private GradientDrawable shape(int color, int r) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(dp(r));
+                  return d;
               }
 
-              private String latestRelease()
-                  throws Exception {
-
-                  String api =
-                      "https://api.github.com/repos/"
-                      + REPO + "/releases/latest";
-
-                  byte[] data = fetch(api,2097152);
-
-                  JSONObject object = new JSONObject(
-                      new String(
-                          data,
-                          StandardCharsets.UTF_8
-                      )
-                  );
-
-                  return object.getString("tag_name");
-              }
-
-              private void checkRelease() {
-                  updateStatus("Проверка обновлений…");
-
-                  worker.execute(() -> {
-                      try {
-                          String tag = latestRelease();
-
-                          runOnUiThread(() -> {
-                              if (isDestroyed()) return;
-
-                              version.setText(
-                                  "Последняя версия: " + tag
-                              );
-
-                              status.setText(
-                                  "Проверка завершена"
-                              );
-                          });
-
-                      } catch (Exception e) {
-                          updateStatus(
-                              "Ошибка GitHub: "
-                              + e.getMessage()
-                          );
-                      }
-                  });
-              }
-
-              private void downloadProfiles() {
-                  save();
-
-                  updateStatus("Получение списка файлов…");
-
-                  worker.execute(() -> {
-                      try {
-                          String tag = latestRelease();
-
-                          String base =
-                              "https://raw.githubusercontent.com/"
-                              + REPO + "/"
-                              + Uri.encode(tag) + "/";
-
-                          String alt = null;
-                          String service = null;
-
-                          try {
-                              alt = decode(
-                                  fetch(
-                                      base
-                                      + Uri.encode(
-                                          "general (ALT14).bat"
-                                      ),
-                                      1048576
-                                  )
-                              );
-                          } catch (IOException ignored) {
-                          }
-
-                          try {
-                              service = decode(
-                                  fetch(
-                                      base + "service.bat",
-                                      1048576
-                                  )
-                              );
-                          } catch (IOException ignored) {
-                          }
-
-                          if (alt == null && service == null) {
-                              throw new IOException(
-                                  "Файлы недоступны. "
-                                  + "Проверьте сеть и состав релиза."
-                              );
-                          }
-
-                          final String finalAlt = alt;
-                          final String finalService = service;
-
-                          runOnUiThread(() -> {
-                              if (isDestroyed()) return;
-
-                              save();
-
-                              SharedPreferences.Editor change =
-                                  prefs.edit();
-
-                              if (finalAlt != null) {
-                                  String old =
-                                      prefs.getString("alt14","");
-
-                                  if (!old.isEmpty()) {
-                                      change.putString(
-                                          "backup_alt14",old
-                                      );
-                                  }
-
-                                  change.putString(
-                                      "alt14",finalAlt
-                                  );
-                              }
-
-                              if (finalService != null) {
-                                  String old =
-                                      prefs.getString("service","");
-
-                                  if (!old.isEmpty()) {
-                                      change.putString(
-                                          "backup_service",old
-                                      );
-                                  }
-
-                                  change.putString(
-                                      "service",finalService
-                                  );
-                              }
-
-                              change.putString("version",tag);
-                              change.apply();
-
-                              version.setText(
-                                  "Версия Flowseal: " + tag
-                              );
-
-                              editor.setText(
-                                  prefs.getString(current,"")
-                              );
-
-                              status.setText(
-                                  "ALT14: "
-                                  + (finalAlt == null
-                                      ? "не загружен"
-                                      : "загружен")
-                                  + "\nservice.bat: "
-                                  + (finalService == null
-                                      ? "не загружен"
-                                      : "загружен")
-                              );
-
-                              message("Загрузка завершена");
-                          });
-
-                      } catch (Exception e) {
-                          updateStatus(
-                              "Ошибка загрузки: "
-                              + e.getMessage()
-                          );
-                      }
-                  });
-              }
-
-              private byte[] fetch(
-                  String address,
-                  int limit
-              ) throws IOException {
-
-                  HttpURLConnection connection =
-                      (HttpURLConnection)
-                      new URL(address).openConnection();
-
-                  connection.setConnectTimeout(15000);
-                  connection.setReadTimeout(25000);
-
-                  connection.setRequestProperty(
-                      "User-Agent",
-                      "Zapp-Android-0.2"
-                  );
-
-                  try {
-                      int code = connection.getResponseCode();
-
-                      if (code != 200) {
-                          throw new IOException(
-                              "HTTP " + code
-                          );
-                      }
-
-                      try (
-                          InputStream in =
-                              connection.getInputStream();
-
-                          ByteArrayOutputStream out =
-                              new ByteArrayOutputStream()
-                      ) {
-                          byte[] buffer = new byte[8192];
-
-                          int n;
-
-                          while ((n = in.read(buffer)) != -1) {
-                              if (out.size() + n > limit) {
-                                  throw new IOException(
-                                      "Файл слишком большой"
-                                  );
-                              }
-
-                              out.write(buffer,0,n);
-                          }
-
-                          return out.toByteArray();
-                      }
-
-                  } finally {
-                      connection.disconnect();
-                  }
-              }
-
-              private String decode(byte[] bytes) {
-                  try {
-                      return StandardCharsets.UTF_8
-                          .newDecoder()
-                          .decode(ByteBuffer.wrap(bytes))
-                          .toString();
-
-                  } catch (Exception e) {
-                      return new String(
-                          bytes,
-                          Charset.forName("windows-1251")
-                      );
-                  }
-              }
-
-              private void openTelegram() {
-                  try {
-                      String value =
-                          telegram.getText().toString().trim();
-
-                      Uri uri = Uri.parse(value);
-
-                      boolean https =
-                          "https".equalsIgnoreCase(
-                              uri.getScheme()
-                          )
-                          && "t.me".equalsIgnoreCase(
-                              uri.getHost()
-                          )
-                          && uri.getUserInfo() == null
-                          && uri.getPort() == -1
-                          && (
-                              "/proxy".equals(uri.getPath())
-                              || "/socks".equals(uri.getPath())
-                          );
-
-                      boolean tg =
-                          "tg".equalsIgnoreCase(
-                              uri.getScheme()
-                          )
-                          && (
-                              "proxy".equalsIgnoreCase(
-                                  uri.getHost()
-                              )
-                              || "socks".equalsIgnoreCase(
-                                  uri.getHost()
-                              )
-                          );
-
-                      if (!https && !tg) {
-                          message(
-                              "Вставьте корректную ссылку Telegram"
-                          );
-                          return;
-                      }
-
-                      String server =
-                          uri.getQueryParameter("server");
-
-                      String port =
-                          uri.getQueryParameter("port");
-
-                      if (server == null
-                          || server.trim().isEmpty()
-                          || port == null) {
-
-                          message("Не указан сервер или порт");
-                          return;
-                      }
-
-                      int number = Integer.parseInt(port);
-
-                      if (number < 1 || number > 65535) {
-                          message("Неверный порт");
-                          return;
-                      }
-
-                      Intent intent = new Intent(
-                          Intent.ACTION_VIEW,
-                          uri
-                      );
-
-                      intent.setPackage(
-                          "org.telegram.messenger"
-                      );
-
-                      startActivity(intent);
-
-                      telegram.setText("");
-
-                  } catch (
-                      android.content.ActivityNotFoundException e
-                  ) {
-                      message("Официальный Telegram не найден");
-
-                  } catch (Exception e) {
-                      message("Ошибка формата ссылки");
-                  }
-              }
-
-              private void updateStatus(String value) {
-                  runOnUiThread(() -> {
-                      if (!isDestroyed()) {
-                          status.setText(value);
-                      }
-                  });
-              }
-
-              private int dp(int value) {
-                  return Math.round(
-                      value
-                      * getResources()
-                          .getDisplayMetrics().density
-                  );
-              }
-
-              private GradientDrawable background(
-                  int color,
-                  int radius
-              ) {
-                  GradientDrawable shape =
-                      new GradientDrawable();
-
-                  shape.setColor(color);
-                  shape.setCornerRadius(dp(radius));
-
-                  return shape;
-              }
-
-              private TextView text(
-                  String value,
-                  int size,
-                  int color
-              ) {
+              private TextView text(String v, int size, int color) {
                   TextView t = new TextView(this);
-
-                  t.setText(value);
+                  t.setText(v);
                   t.setTextSize(size);
                   t.setTextColor(color);
-
-                  t.setPadding(
-                      dp(5),dp(6),dp(5),dp(6)
-                  );
-
-                  root.addView(
-                      t,
-                      new LinearLayout.LayoutParams(-1,-2)
-                  );
-
+                  t.setPadding(dp(4), dp(6), dp(4), dp(6));
+                  root.addView(t, new LinearLayout.LayoutParams(-1, -2));
                   return t;
               }
 
-              private void title(String value,int size) {
-                  TextView t = text(
-                      value,size,WHITE
-                  );
-
-                  t.setTypeface(
-                      Typeface.DEFAULT_BOLD
-                  );
+              private void title(String v, int size) {
+                  TextView t = text(v, size, WHITE);
+                  t.setTypeface(Typeface.DEFAULT_BOLD);
               }
 
-              private void button(
-                  String label,
-                  View.OnClickListener listener
-              ) {
+              private Button button(String label, View.OnClickListener l) {
                   Button b = new Button(this);
-
                   b.setAllCaps(false);
                   b.setText(label);
                   b.setTextSize(15);
                   b.setTextColor(WHITE);
-
-                  b.setBackground(
-                      background(PURPLE,18)
-                  );
-
-                  b.setOnClickListener(listener);
-
-                  LinearLayout.LayoutParams params =
-                      new LinearLayout.LayoutParams(
-                          -1,dp(58)
-                      );
-
-                  params.setMargins(
-                      0,dp(6),0,dp(6)
-                  );
-
-                  root.addView(b,params);
+                  b.setBackground(shape(PURPLE, 18));
+                  b.setOnClickListener(l);
+                  LinearLayout.LayoutParams p =
+                          new LinearLayout.LayoutParams(-1, dp(56));
+                  p.setMargins(0, dp(6), 0, dp(6));
+                  root.addView(b, p);
+                  return b;
               }
 
               private EditText input(String hint) {
                   EditText e = new EditText(this);
-
                   e.setHint(hint);
                   e.setHintTextColor(GREY);
                   e.setTextColor(WHITE);
                   e.setTextSize(15);
-
-                  e.setBackground(
-                      background(CARD,18)
-                  );
-
-                  e.setPadding(
-                      dp(16),dp(16),dp(16),dp(16)
-                  );
-
+                  e.setBackground(shape(CARD, 18));
+                  e.setPadding(dp(14), dp(14), dp(14), dp(14));
                   LinearLayout.LayoutParams p =
-                      new LinearLayout.LayoutParams(
-                          -1,-2
-                      );
-
-                  p.setMargins(
-                      0,dp(8),0,dp(8)
-                  );
-
-                  root.addView(e,p);
-
+                          new LinearLayout.LayoutParams(-1, -2);
+                  p.setMargins(0, dp(8), 0, dp(8));
+                  root.addView(e, p);
                   return e;
               }
 
-              private void gap(int height) {
-                  root.addView(
-                      new View(this),
-                      -1,dp(height)
-                  );
+              private void gap(int h) {
+                  root.addView(new View(this), -1, dp(h));
               }
 
-              private void message(String value) {
-                  Toast.makeText(
-                      this,value,Toast.LENGTH_SHORT
-                  ).show();
+              private void message(String m) {
+                  Toast.makeText(this, m, Toast.LENGTH_SHORT).show();
               }
 
               @Override
@@ -1056,45 +595,42 @@ jobs:
 
               @Override
               protected void onDestroy() {
+                  Process p = running;
+                  if (p != null && p.isAlive()) p.destroyForcibly();
                   worker.shutdownNow();
                   super.onDestroy();
               }
           }
           EOF
 
-      - name: Verify project
+      - name: Compile Zapp v0.3 APK
         shell: bash
         run: |
-          java -version
-          gradle --version
+          set -euo pipefail
 
-          test -f app/build.gradle
-          test -f app/src/main/AndroidManifest.xml
-          test -f app/src/main/java/com/zapp/mobile/MainActivity.java
-
-          echo "Project files created successfully"
-
-      - name: Compile Zapp APK
-        shell: bash
-        run: |
           gradle :app:assembleDebug \
             --no-daemon \
-            --stacktrace \
-            --console=plain
+            --console=plain \
+            --stacktrace
 
-      - name: Prepare APK
-        shell: bash
-        run: |
-          cp app/build/outputs/apk/debug/app-debug.apk Zapp-v0.2.apk
-          ls -lh Zapp-v0.2.apk
-          sha256sum Zapp-v0.2.apk > SHA256.txt
+          APK="app/build/outputs/apk/debug/app-debug.apk"
 
-      - name: Upload Zapp APK
+          test -s "$APK"
+
+          unzip -l "$APK" | grep lib/arm64-v8a/libspoofdpi.so
+
+          cp "$APK" Zapp-v0.3.apk
+
+          sha256sum Zapp-v0.3.apk > SHA256.txt
+
+          ls -lh Zapp-v0.3.apk
+
+      - name: Upload Zapp v0.3 APK
         uses: actions/upload-artifact@v4
         with:
-          name: Zapp-v0.2-Android
+          name: Zapp-v0.3-APK
           path: |
-            Zapp-v0.2.apk
+            Zapp-v0.3.apk
             SHA256.txt
           if-no-files-found: error
           retention-days: 30
