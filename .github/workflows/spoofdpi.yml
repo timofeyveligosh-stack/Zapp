@@ -1,0 +1,370 @@
+name: Zapp v0.3 - SpoofDPI Android ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/spoofdpi.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-engine:
+    name: Build SpoofDPI for Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Check Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          echo "Android SDK: $SDK"
+
+          if [ ! -d "$SDK" ]; then
+            echo "::error::Android SDK not found"
+            exit 1
+          fi
+
+          MANAGER="$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager \
+            | sort -V | tail -n 1)"
+
+          if [ -z "$MANAGER" ]; then
+            echo "::error::SDK manager not found"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$MANAGER" >> "$GITHUB_ENV"
+
+          "$MANAGER" --version
+
+          echo "Android SDK ready"
+
+      - name: Install Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK_VERSION="28.2.13676358"
+
+          NDK_DIR="$ANDROID_HOME/ndk/$NDK_VERSION"
+
+          if [ ! -d "$NDK_DIR" ]; then
+            echo "Downloading Android NDK"
+
+            "$SDKMANAGER" "ndk;$NDK_VERSION"
+          fi
+
+          if [ ! -d "$NDK_DIR" ]; then
+            echo "::error::NDK installation failed"
+            exit 1
+          fi
+
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          echo "ZAPP_NDK=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+
+          "$TOOLCHAIN/aarch64-linux-android26-clang" --version
+
+          echo "NDK installed successfully"
+
+      - name: Create build directories
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$GITHUB_WORKSPACE/result"
+          mkdir -p "$GITHUB_WORKSPACE/diagnostics"
+
+          echo "Build directories ready"
+
+      - name: Download SpoofDPI release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          API="https://api.github.com/repos/xvzc/SpoofDPI/releases/latest"
+
+          RELEASE="$GITHUB_WORKSPACE/diagnostics/release.json"
+
+          curl \
+            --fail \
+            --silent \
+            --show-error \
+            --location \
+            --retry 3 \
+            "$API" \
+            -o "$RELEASE"
+
+          TAG="$(jq -er '.tag_name' "$RELEASE")"
+
+          echo "Latest release: $TAG"
+
+          SOURCE="$RUNNER_TEMP/spoofdpi-source"
+
+          git clone \
+            --depth 1 \
+            --branch "$TAG" \
+            https://github.com/xvzc/SpoofDPI.git \
+            "$SOURCE"
+
+          cd "$SOURCE"
+
+          COMMIT="$(git rev-parse HEAD)"
+
+          echo "SpoofDPI tag: $TAG"
+          echo "SpoofDPI commit: $COMMIT"
+
+          echo "SPOOF_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "SPOOF_COMMIT=$COMMIT" >> "$GITHUB_ENV"
+          echo "SPOOF_SOURCE=$SOURCE" >> "$GITHUB_ENV"
+
+          printf '%s\n' "$TAG" \
+            > "$GITHUB_WORKSPACE/result/version.txt"
+
+          printf '%s\n' "$COMMIT" \
+            > "$GITHUB_WORKSPACE/result/commit.txt"
+
+          find . -maxdepth 4 -type f \
+            | sort \
+            > "$GITHUB_WORKSPACE/diagnostics/source-files.txt"
+
+          ls -la
+
+      - name: Check source code
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$SPOOF_SOURCE"
+
+          if [ ! -f go.mod ]; then
+            echo "::error::go.mod not found"
+            find . -name go.mod
+            exit 1
+          fi
+
+          echo "Go project detected"
+
+          cat go.mod
+
+          cp go.mod \
+            "$GITHUB_WORKSPACE/diagnostics/go.mod.txt"
+
+          go version
+
+      - name: Configure Android ARM64 compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CC_PATH="$TOOLCHAIN/aarch64-linux-android26-clang"
+
+          CXX_PATH="$TOOLCHAIN/aarch64-linux-android26-clang++"
+
+          test -x "$CC_PATH"
+          test -x "$CXX_PATH"
+
+          echo "GOOS=android" >> "$GITHUB_ENV"
+          echo "GOARCH=arm64" >> "$GITHUB_ENV"
+          echo "CGO_ENABLED=1" >> "$GITHUB_ENV"
+          echo "CC=$CC_PATH" >> "$GITHUB_ENV"
+          echo "CXX=$CXX_PATH" >> "$GITHUB_ENV"
+
+          echo "Android ARM64 compiler configured"
+
+      - name: Download Go dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$SPOOF_SOURCE"
+
+          go mod download
+
+          go mod verify
+
+          echo "Dependencies downloaded"
+
+      - name: Find SpoofDPI application
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$SPOOF_SOURCE"
+
+          PACKAGES="$GITHUB_WORKSPACE/diagnostics/packages.txt"
+
+          go list \
+            -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' \
+            ./... \
+            | sed '/^$/d' \
+            | tee "$PACKAGES"
+
+          PACKAGE="$(grep -iE '(^|/)spoofdpi$' \
+            "$PACKAGES" | head -n 1 || true)"
+
+          if [ -z "$PACKAGE" ]; then
+
+            COUNT="$(wc -l < "$PACKAGES")"
+
+            if [ "$COUNT" -eq 1 ]; then
+              PACKAGE="$(head -n 1 "$PACKAGES")"
+            fi
+
+          fi
+
+          if [ -z "$PACKAGE" ]; then
+            echo "::error::Unable to identify SpoofDPI main package"
+            cat "$PACKAGES"
+            exit 1
+          fi
+
+          echo "Selected package: $PACKAGE"
+
+          echo "SPOOF_PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
+
+      - name: Compile SpoofDPI Android ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$SPOOF_SOURCE"
+
+          OUTPUT="$GITHUB_WORKSPACE/result/spoofdpi-arm64"
+
+          LOG="$GITHUB_WORKSPACE/diagnostics/build.log"
+
+          echo "Starting compilation"
+
+          echo "Target: $GOOS"
+          echo "Architecture: $GOARCH"
+          echo "Package: $SPOOF_PACKAGE"
+          echo "Version: $SPOOF_TAG"
+
+          go build \
+            -buildmode=pie \
+            -trimpath \
+            -ldflags="-s -w -linkmode external -extldflags=-Wl,-z,max-page-size=16384" \
+            -o "$OUTPUT" \
+            "$SPOOF_PACKAGE" \
+            2>&1 | tee "$LOG"
+
+          test -s "$OUTPUT"
+
+          echo "Compilation finished"
+
+      - name: Check compiled engine
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$GITHUB_WORKSPACE/result"
+
+          chmod 755 spoofdpi-arm64
+
+          file spoofdpi-arm64
+
+          ls -lh spoofdpi-arm64
+
+          "$TOOLCHAIN/llvm-readelf" \
+            -h spoofdpi-arm64 \
+            | tee architecture.txt
+
+          "$TOOLCHAIN/llvm-readelf" \
+            -l spoofdpi-arm64 \
+            | tee segments.txt
+
+          "$TOOLCHAIN/llvm-readelf" \
+            -d spoofdpi-arm64 \
+            | tee dependencies.txt
+
+          if ! grep -q "AArch64" architecture.txt; then
+            echo "::error::Unexpected architecture"
+            exit 1
+          fi
+
+          sha256sum spoofdpi-arm64 > SHA256.txt
+
+          echo "ARM64 architecture verified"
+
+      - name: Generate engine report
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$GITHUB_WORKSPACE/result"
+
+          SIZE="$(du -h spoofdpi-arm64 | cut -f1)"
+
+          {
+            echo "Zapp v0.3"
+            echo "SpoofDPI Android compilation"
+            echo ""
+            echo "Version: $SPOOF_TAG"
+            echo "Commit: $SPOOF_COMMIT"
+            echo "Architecture: ARM64"
+            echo "Target OS: Android"
+            echo "Binary size: $SIZE"
+            echo "Compilation: SUCCESS"
+            echo "Android runtime test: NOT TESTED"
+            echo "VPN integration: NOT IMPLEMENTED"
+          } > report.txt
+
+          cat report.txt
+
+          {
+            echo "## Zapp v0.3 - SpoofDPI"
+            echo ""
+            echo "| Component | Result |"
+            echo "|---|---|"
+            echo "| Source | $SPOOF_TAG |"
+            echo "| Android compilation | Success |"
+            echo "| Architecture | ARM64 |"
+            echo "| Binary size | $SIZE |"
+            echo "| Runtime test | Pending |"
+            echo "| APK integration | Pending |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SpoofDPI engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zapp-v0.3-SpoofDPI-ARM64
+          path: result/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zapp-v0.3-Diagnostics
+          path: diagnostics/
+          if-no-files-found: ignore
+          retention-days: 14
