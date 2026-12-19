@@ -1,50 +1,98 @@
-name: Zapp Android APK
+name: Zapp v0.2 Android APK
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    name: Build Zapp APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Java
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-- name: Setup Android SDK
+
+      - name: Configure Android SDK
         shell: bash
         run: |
-          echo "Android SDK: $ANDROID_HOME"
-          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          set -e
 
-      - name: Install Android 16 SDK
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          echo "Using Android SDK: $SDK"
+
+          if [ ! -d "$SDK" ]; then
+            echo "Android SDK directory not found"
+            exit 1
+          fi
+
+          MANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+
+          if [ -z "$MANAGER" ]; then
+            echo "sdkmanager not found"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$MANAGER" >> "$GITHUB_ENV"
+
+          echo "$(dirname "$MANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+          echo "SDK manager: $MANAGER"
+
+          "$MANAGER" --version
+
+      - name: Install Android 16 components
         shell: bash
         run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          "$SDKMANAGER" --version
-          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+          set -e
 
-      - name: Install Gradle
+          if [ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" ]; then
+            "$SDKMANAGER" "platforms;android-36"
+          fi
+
+          if [ ! -d "$ANDROID_HOME/build-tools/36.0.0" ]; then
+            "$SDKMANAGER" "build-tools;36.0.0"
+          fi
+
+          if [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
+            "$SDKMANAGER" "build-tools;35.0.0"
+          fi
+
+          echo "Android SDK ready"
+
+          ls "$ANDROID_HOME/platforms"
+          ls "$ANDROID_HOME/build-tools"
+
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
+          cache-disabled: true
 
-      - name: Create Zapp project
+      - name: Create Android project
         shell: bash
         run: |
+          set -e
+
           mkdir -p app/src/main/java/com/zapp/mobile
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/drawable
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -62,8 +110,14 @@ jobs:
               }
           }
 
-          rootProject.name = 'Zapp'
-          include ':app'
+          rootProject.name = "Zapp"
+          include ":app"
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          org.gradle.daemon=false
+          android.useAndroidX=true
           EOF
 
           cat > build.gradle <<'EOF'
@@ -82,11 +136,21 @@ jobs:
               compileSdk 36
 
               defaultConfig {
-                  applicationId 'com.zapp.mobile'
+                  applicationId "com.zapp.mobile"
                   minSdk 26
                   targetSdk 36
-                  versionCode 1
-                  versionName '0.1'
+                  versionCode 2
+                  versionName "0.2"
+              }
+
+              buildTypes {
+                  debug {
+                      debuggable true
+                  }
+
+                  release {
+                      minifyEnabled false
+                  }
               }
 
               compileOptions {
@@ -96,6 +160,37 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+              <style name="AppTheme"
+                  parent="@android:style/Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">#0D0B16</item>
+                  <item name="android:colorAccent">#9772FF</item>
+                  <item name="android:fontFamily">sans</item>
+                  <item name="android:navigationBarColor">#0D0B16</item>
+                  <item name="android:statusBarColor">#0D0B16</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+
+              <path
+                  android:fillColor="#171126"
+                  android:pathData="M0,0H108V108H0Z"/>
+
+              <path
+                  android:fillColor="#A47AFF"
+                  android:pathData="M60,13L25,61L49,61L42,95L84,43L59,43Z"/>
+          </vector>
+          EOF
+
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -103,9 +198,10 @@ jobs:
 
               <application
                   android:label="Zapp"
+                  android:icon="@drawable/icon"
+                  android:theme="@style/AppTheme"
                   android:allowBackup="false"
-                  android:usesCleartextTraffic="false"
-                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  android:usesCleartextTraffic="false">
 
                   <activity
                       android:name=".MainActivity"
@@ -123,505 +219,609 @@ jobs:
           </manifest>
           EOF
 
+      - name: Create Zapp application
+        shell: bash
+        run: |
           cat > app/src/main/java/com/zapp/mobile/MainActivity.java <<'EOF'
           package com.zapp.mobile;
 
-          import android.app.*;
-          import android.os.*;
-          import android.graphics.*;
-          import android.graphics.drawable.*;
-          import android.content.*;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.os.Bundle;
+          import android.os.Build;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.net.Uri;
-          import android.view.*;
-          import android.widget.*;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.WindowInsets;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
 
-          import java.io.*;
-          import java.net.*;
-          import java.nio.charset.*;
-          import java.util.concurrent.*;
-          import java.util.zip.*;
-          import org.json.*;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.IOException;
+          import java.net.URL;
+          import java.net.HttpURLConnection;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.charset.Charset;
+          import java.nio.ByteBuffer;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          import org.json.JSONObject;
 
           public class MainActivity extends Activity {
 
-              private final int BG = Color.parseColor("#100E19");
-              private final int CARD = Color.parseColor("#211C31");
-              private final int PURPLE = Color.parseColor("#8053E9");
-              private final int LIGHT = Color.parseColor("#C8B4FF");
-              private final int MUTED = Color.parseColor("#AAA2BD");
+              private final int BG = Color.parseColor("#0D0B16");
+              private final int CARD = Color.parseColor("#211B32");
+              private final int PURPLE = Color.parseColor("#8055E7");
+              private final int LIGHT = Color.parseColor("#C9B5FF");
+              private final int GREY = Color.parseColor("#AAA4BF");
+              private final int WHITE = Color.WHITE;
 
               private LinearLayout root;
               private TextView status;
+              private TextView profile;
               private TextView version;
               private EditText editor;
               private EditText telegram;
 
-              private String current = "alt14";
-
               private SharedPreferences prefs;
+
+              private String current = "alt14";
 
               private final ExecutorService worker =
                   Executors.newSingleThreadExecutor();
 
+              private static final String REPO =
+                  "Flowseal/zapret-discord-youtube";
+
               @Override
-              public void onCreate(Bundle state) {
+              protected void onCreate(Bundle state) {
                   super.onCreate(state);
 
-                  prefs = getSharedPreferences("zapp", MODE_PRIVATE);
+                  prefs = getSharedPreferences(
+                      "zapp_settings",
+                      MODE_PRIVATE
+                  );
 
                   ScrollView scroll = new ScrollView(this);
                   scroll.setBackgroundColor(BG);
+                  scroll.setFillViewport(true);
 
                   root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
-                  root.setPadding(dp(20), dp(32), dp(20), dp(40));
+                  root.setPadding(dp(20),dp(24),dp(20),dp(40));
 
                   scroll.addView(root);
 
                   if (Build.VERSION.SDK_INT >= 30) {
-                      scroll.setOnApplyWindowInsetsListener((v, insets) -> {
-                          android.graphics.Insets bars =
-                              insets.getInsets(
+                      scroll.setOnApplyWindowInsetsListener((v,i) -> {
+                          android.graphics.Insets b =
+                              i.getInsets(
                                   WindowInsets.Type.systemBars()
                                   | WindowInsets.Type.displayCutout()
                                   | WindowInsets.Type.ime()
                               );
+
                           v.setPadding(
-                              bars.left, bars.top,
-                              bars.right, bars.bottom
+                              b.left,b.top,b.right,b.bottom
                           );
-                          return insets;
+
+                          return i;
                       });
                   }
 
                   setContentView(scroll);
 
-                  title("⚡ Zapp", 36, LIGHT);
-                  text("Android • Менеджер профилей", 15, MUTED);
-
-                  space(24);
-
-                  title("Главная", 23, Color.WHITE);
-
-                  status = text(
-                      "Сетевой движок не установлен",
-                      16,
-                      LIGHT
-                  );
-
-                  version = text(
-                      "Версия конфигурации: "
-                      + prefs.getString("version", "не загружена"),
-                      14,
-                      MUTED
-                  );
-
-                  space(10);
-
-                  button("Проверить обновления", v -> checkRelease(false));
-
-                  button("Загрузить профили Flowseal", v -> {
-                      new AlertDialog.Builder(this)
-                          .setTitle("Загрузка профилей")
-                          .setMessage(
-                              "Загрузить ALT14 и service.bat? "
-                              + "Текущие сохранённые настройки "
-                              + "будут заменены. Сохраните изменения "
-                              + "перед продолжением."
-                          )
-                          .setPositiveButton(
-                              "Загрузить",
-                              (d,w) -> checkRelease(true)
-                          )
-                          .setNegativeButton("Отмена", null)
-                          .show();
-                  });
-
-                  space(20);
-
-                  title("Редактор Zapret", 23, Color.WHITE);
+                  title("⚡ Zapp",36);
 
                   text(
-                      "Файлы открываются как текст. "
-                      + "Windows-команды не исполняются.",
-                      14,
-                      MUTED
+                      Build.MANUFACTURER + " " + Build.MODEL,
+                      15,GREY
                   );
 
-                  button("General (ALT14)", v -> switchEditor("alt14"));
-                  button("service.bat", v -> switchEditor("service"));
+                  text(
+                      "Android " + Build.VERSION.RELEASE
+                      + " • Версия 0.2",
+                      14,GREY
+                  );
 
-                  editor = input("Содержимое конфигурации");
+                  gap(24);
+
+                  TextView logo = text("⚡",54,LIGHT);
+                  logo.setGravity(Gravity.CENTER);
+                  logo.setBackground(background(CARD,30));
+                  logo.setPadding(0,dp(24),0,dp(24));
+
+                  gap(10);
+
+                  status = text(
+                      "Менеджер конфигураций готов",
+                      17,LIGHT
+                  );
+
+                  status.setGravity(Gravity.CENTER);
+
+                  TextView info = text(
+                      "Сетевой движок пока не подключён",
+                      13,GREY
+                  );
+
+                  info.setGravity(Gravity.CENTER);
+
+                  gap(22);
+
+                  title("Обновления",23);
+
+                  version = text(
+                      "Версия Flowseal: "
+                      + prefs.getString("version","не определена"),
+                      15,GREY
+                  );
+
+                  button(
+                      "Проверить обновления",
+                      v -> checkRelease()
+                  );
+
+                  button(
+                      "Загрузить ALT14 и service.bat",
+                      v -> confirmDownload()
+                  );
+
+                  gap(22);
+
+                  title("Профили Zapret",23);
+
+                  profile = text(
+                      "Выбран General (ALT14)",
+                      16,LIGHT
+                  );
+
+                  button(
+                      "⚡  General (ALT14)",
+                      v -> selectProfile("alt14")
+                  );
+
+                  button(
+                      "⚙  service.bat",
+                      v -> selectProfile("service")
+                  );
+
+                  gap(14);
+
+                  title("Редактор конфигурации",21);
+
+                  text(
+                      "Редактирование текстовых файлов. "
+                      + "Windows-команды не запускаются.",
+                      13,GREY
+                  );
+
+                  editor = input(
+                      "Загрузите конфигурацию или вставьте текст"
+                  );
+
                   editor.setTypeface(Typeface.MONOSPACE);
                   editor.setTextSize(13);
                   editor.setMinLines(9);
-                  editor.setMaxLines(18);
+                  editor.setMaxLines(17);
                   editor.setGravity(Gravity.TOP | Gravity.START);
-                  editor.setText(prefs.getString("alt14", ""));
 
-                  button("Сохранить изменения", v -> {
-                      saveEditor();
-                      toast("Изменения сохранены");
-                  });
+                  editor.setText(
+                      prefs.getString("alt14","")
+                  );
 
-                  button("Восстановить предыдущую версию", v -> {
-                      String old = prefs.getString("backup_" + current, null);
-
-                      if (old == null) {
-                          toast("Резервной копии пока нет");
-                          return;
+                  button(
+                      "Сохранить изменения",
+                      v -> {
+                          save();
+                          message("Настройки сохранены");
                       }
+                  );
 
-                      editor.setText(old);
-                      saveEditor();
-                      toast("Предыдущая версия восстановлена");
-                  });
+                  button(
+                      "Восстановить резервную копию",
+                      v -> restore()
+                  );
 
-                  space(20);
+                  gap(24);
 
-                  title("Telegram", 23, Color.WHITE);
+                  title("Telegram",23);
 
                   text(
-                      "Откройте ссылку своего MTProto "
-                      + "или SOCKS5-прокси в Telegram.",
-                      14,
-                      MUTED
+                      "Открытие пользовательской ссылки "
+                      + "MTProto или SOCKS5 в Telegram.",
+                      14,GREY
                   );
 
                   telegram = input(
-                      "https://t.me/proxy?... или tg://proxy?..."
+                      "Вставьте ссылку прокси"
                   );
 
                   telegram.setSingleLine(true);
+                  telegram.setSaveEnabled(false);
 
-                  button("Открыть в Telegram", v -> openTelegram());
-
-                  space(20);
-
-                  title("О приложении", 22, Color.WHITE);
-                  text("Zapp 0.1 • Android 16", 15, LIGHT);
-                  text(
-                      "Локальный редактор конфигураций. "
-                      + "Не требует ROOT. "
-                      + "Прокси-ссылки не сохраняются.",
-                      14,
-                      MUTED
+                  button(
+                      "Открыть в Telegram",
+                      v -> openTelegram()
                   );
+
+                  button(
+                      "Очистить поле",
+                      v -> telegram.setText("")
+                  );
+
+                  gap(22);
+
+                  title("Настройки",23);
+
+                  button(
+                      "Открыть настройки приложения",
+                      v -> {
+                          Intent i = new Intent(
+                              android.provider.Settings
+                                  .ACTION_APPLICATION_DETAILS_SETTINGS
+                          );
+
+                          i.setData(
+                              Uri.parse("package:" + getPackageName())
+                          );
+
+                          startActivity(i);
+                      }
+                  );
+
+                  button(
+                      "О проекте Zapp",
+                      v -> about()
+                  );
+
+                  gap(20);
+
+                  TextView footer = text(
+                      "Zapp 0.2 • Android",
+                      13,GREY
+                  );
+
+                  footer.setGravity(Gravity.CENTER);
               }
 
-              private void saveEditor() {
-                  prefs.edit()
-                      .putString(current, editor.getText().toString())
-                      .apply();
+              private void about() {
+                  new AlertDialog.Builder(this)
+                      .setTitle("Zapp v0.2")
+                      .setMessage(
+                          "Менеджер конфигураций Zapret.\n\n"
+                          + "Поддерживается просмотр и изменение "
+                          + "ALT14 и service.bat.\n\n"
+                          + "Сетевой движок Android "
+                          + "в эту версию не входит.\n\n"
+                          + "ROOT не требуется."
+                      )
+                      .setPositiveButton("Понятно",null)
+                      .show();
               }
 
-              private void switchEditor(String name) {
-                  saveEditor();
-                  current = name;
+              private void confirmDownload() {
+                  new AlertDialog.Builder(this)
+                      .setTitle("Загрузка конфигураций")
+                      .setMessage(
+                          "Загрузить доступные файлы "
+                          + "из последнего релиза Flowseal?\n\n"
+                          + "Предыдущие данные будут сохранены "
+                          + "в резервной копии."
+                      )
+                      .setPositiveButton(
+                          "Загрузить",
+                          (d,w) -> downloadProfiles()
+                      )
+                      .setNegativeButton("Отмена",null)
+                      .show();
+              }
 
-                  editor.setText(prefs.getString(name, ""));
+              private void save() {
+                  if (editor == null) return;
 
-                  toast(
-                      name.equals("alt14")
-                      ? "Открыт General (ALT14)"
+                  String value = editor.getText().toString();
+                  String previous = prefs.getString(current,"");
+
+                  if (!value.equals(previous)) {
+                      SharedPreferences.Editor change =
+                          prefs.edit();
+
+                      if (!previous.isEmpty()) {
+                          change.putString(
+                              "backup_" + current,
+                              previous
+                          );
+                      }
+
+                      change.putString(current,value);
+                      change.apply();
+                  }
+              }
+
+              private void restore() {
+                  String old = prefs.getString(
+                      "backup_" + current,
+                      null
+                  );
+
+                  if (old == null) {
+                      message("Резервной копии пока нет");
+                      return;
+                  }
+
+                  editor.setText(old);
+                  save();
+                  message("Конфигурация восстановлена");
+              }
+
+              private void selectProfile(String key) {
+                  save();
+
+                  current = key;
+
+                  editor.setText(
+                      prefs.getString(current,"")
+                  );
+
+                  profile.setText(
+                      key.equals("alt14")
+                      ? "Выбран General (ALT14)"
+                      : "Выбран service.bat"
+                  );
+
+                  editor.setSelection(0);
+
+                  message(
+                      key.equals("alt14")
+                      ? "Открыт ALT14"
                       : "Открыт service.bat"
                   );
               }
 
-              private void openTelegram() {
-                  try {
-                      String raw = telegram.getText().toString().trim();
-                      Uri u = Uri.parse(raw);
+              private String latestRelease()
+                  throws Exception {
 
-                      boolean https =
-                          "https".equalsIgnoreCase(u.getScheme())
-                          && "t.me".equalsIgnoreCase(u.getHost())
-                          && u.getUserInfo() == null
-                          && u.getPort() == -1
-                          && (
-                              "/proxy".equals(u.getPath())
-                              || "/socks".equals(u.getPath())
-                          );
+                  String api =
+                      "https://api.github.com/repos/"
+                      + REPO + "/releases/latest";
 
-                      boolean tg =
-                          "tg".equalsIgnoreCase(u.getScheme())
-                          && (
-                              "proxy".equalsIgnoreCase(u.getHost())
-                              || "socks".equalsIgnoreCase(u.getHost())
-                          );
+                  byte[] data = fetch(api,2097152);
 
-                      if (!https && !tg) {
-                          toast("Нужна корректная ссылка Telegram-прокси");
-                          return;
-                      }
+                  JSONObject object = new JSONObject(
+                      new String(
+                          data,
+                          StandardCharsets.UTF_8
+                      )
+                  );
 
-                      String server = u.getQueryParameter("server");
-                      String port = u.getQueryParameter("port");
-
-                      if (server == null || server.trim().isEmpty()
-                          || port == null) {
-                          toast("Не указан сервер или порт");
-                          return;
-                      }
-
-                      int p = Integer.parseInt(port);
-
-                      if (p < 1 || p > 65535) {
-                          toast("Некорректный порт");
-                          return;
-                      }
-
-                      Intent intent = new Intent(Intent.ACTION_VIEW, u);
-                      intent.setPackage("org.telegram.messenger");
-
-                      startActivity(intent);
-                      telegram.setText("");
-
-                  } catch (ActivityNotFoundException e) {
-                      toast("Официальный Telegram не найден");
-                  } catch (Exception e) {
-                      toast("Ошибка формата ссылки");
-                  }
+                  return object.getString("tag_name");
               }
 
-              private void checkRelease(boolean download) {
-                  status.setText("Подключение к GitHub…");
+              private void checkRelease() {
+                  updateStatus("Проверка обновлений…");
 
                   worker.execute(() -> {
                       try {
-                          String api =
-                              "https://api.github.com/repos/"
-                              + "Flowseal/zapret-discord-youtube/"
-                              + "releases/latest";
-
-                          HttpURLConnection con = connect(api);
-                          String json;
-
-                          try (InputStream in = con.getInputStream()) {
-                              json = new String(
-                                  readLimited(in, 2 * 1024 * 1024),
-                                  StandardCharsets.UTF_8
-                              );
-                          } finally {
-                              con.disconnect();
-                          }
-
-                          JSONObject release = new JSONObject(json);
-                          String tag = release.getString("tag_name");
-
-                          if (!download) {
-                              showStatus("Доступная версия: " + tag);
-                              return;
-                          }
-
-                          showStatus("Загрузка " + tag + "…");
-
-                          String zip =
-                              "https://api.github.com/repos/"
-                              + "Flowseal/zapret-discord-youtube/"
-                              + "zipball/" + Uri.encode(tag);
-
-                          HttpURLConnection archive = connect(zip);
-
-                          String alt = null;
-                          String service = null;
-
-                          try (
-                              ZipInputStream zis = new ZipInputStream(
-                                  new BufferedInputStream(
-                                      archive.getInputStream()
-                                  )
-                              )
-                          ) {
-                              ZipEntry entry;
-                              int count = 0;
-                              long total = 0;
-                              byte[] buffer = new byte[8192];
-
-                              while ((entry = zis.getNextEntry()) != null) {
-                                  if (++count > 3000) {
-                                      throw new IOException(
-                                          "Слишком много файлов"
-                                      );
-                                  }
-
-                                  if (entry.isDirectory()) continue;
-
-                                  String filename = entry.getName()
-                                      .replace('\\', '/');
-
-                                  String name = filename.substring(
-                                      filename.lastIndexOf('/') + 1
-                                  );
-
-                                  boolean wanted =
-                                      name.equalsIgnoreCase(
-                                          "general (ALT14).bat"
-                                      )
-                                      || name.equalsIgnoreCase(
-                                          "service.bat"
-                                      );
-
-                                  ByteArrayOutputStream data =
-                                      wanted
-                                      ? new ByteArrayOutputStream()
-                                      : null;
-
-                                  int n;
-
-                                  while ((n = zis.read(buffer)) != -1) {
-                                      total += n;
-
-                                      if (total > 128L * 1024 * 1024) {
-                                          throw new IOException(
-                                              "Архив слишком большой"
-                                          );
-                                      }
-
-                                      if (wanted) {
-                                          if (data.size() + n > 1048576) {
-                                              throw new IOException(
-                                                  "Файл слишком большой"
-                                              );
-                                          }
-
-                                          data.write(buffer, 0, n);
-                                      }
-                                  }
-
-                                  if (wanted) {
-                                      String content = decode(
-                                          data.toByteArray()
-                                      );
-
-                                      if (name.equalsIgnoreCase(
-                                              "service.bat"
-                                          )) {
-                                          service = content;
-                                      } else {
-                                          alt = content;
-                                      }
-                                  }
-
-                                  if (alt != null && service != null) {
-                                      break;
-                                  }
-                              }
-                          } finally {
-                              archive.disconnect();
-                          }
-
-                          if (alt == null && service == null) {
-                              throw new IOException(
-                                  "В этой версии файлы не найдены"
-                              );
-                          }
-
-                          final String loadedAlt = alt;
-                          final String loadedService = service;
+                          String tag = latestRelease();
 
                           runOnUiThread(() -> {
-                              if (isFinishing() || isDestroyed()) return;
-
-                              saveEditor();
-
-                              SharedPreferences.Editor change =
-                                  prefs.edit();
-
-                              if (loadedAlt != null) {
-                                  change.putString(
-                                      "backup_alt14",
-                                      prefs.getString("alt14", "")
-                                  );
-                                  change.putString("alt14", loadedAlt);
-                              }
-
-                              if (loadedService != null) {
-                                  change.putString(
-                                      "backup_service",
-                                      prefs.getString("service", "")
-                                  );
-                                  change.putString(
-                                      "service",
-                                      loadedService
-                                  );
-                              }
-
-                              change.putString("version", tag).apply();
+                              if (isDestroyed()) return;
 
                               version.setText(
-                                  "Версия конфигурации: " + tag
-                              );
-
-                              editor.setText(
-                                  prefs.getString(current, "")
+                                  "Последняя версия: " + tag
                               );
 
                               status.setText(
-                                  "ALT14: "
-                                  + (loadedAlt != null
-                                      ? "загружен" : "не найден")
-                                  + "\nservice.bat: "
-                                  + (loadedService != null
-                                      ? "загружен" : "не найден")
+                                  "Проверка завершена"
                               );
                           });
 
                       } catch (Exception e) {
-                          showStatus(
-                              "Ошибка загрузки: "
-                              + String.valueOf(e.getMessage())
+                          updateStatus(
+                              "Ошибка GitHub: "
+                              + e.getMessage()
                           );
                       }
                   });
               }
 
-              private HttpURLConnection connect(String url)
-                  throws IOException {
+              private void downloadProfiles() {
+                  save();
 
-                  HttpURLConnection c =
-                      (HttpURLConnection) new URL(url).openConnection();
+                  updateStatus("Получение списка файлов…");
 
-                  c.setConnectTimeout(15000);
-                  c.setReadTimeout(30000);
-                  c.setRequestProperty("User-Agent", "Zapp-Android/0.1");
-                  c.setInstanceFollowRedirects(true);
+                  worker.execute(() -> {
+                      try {
+                          String tag = latestRelease();
 
-                  int code = c.getResponseCode();
+                          String base =
+                              "https://raw.githubusercontent.com/"
+                              + REPO + "/"
+                              + Uri.encode(tag) + "/";
 
-                  if (code != 200) {
-                      c.disconnect();
-                      throw new IOException("GitHub HTTP " + code);
-                  }
+                          String alt = null;
+                          String service = null;
 
-                  return c;
+                          try {
+                              alt = decode(
+                                  fetch(
+                                      base
+                                      + Uri.encode(
+                                          "general (ALT14).bat"
+                                      ),
+                                      1048576
+                                  )
+                              );
+                          } catch (IOException ignored) {
+                          }
+
+                          try {
+                              service = decode(
+                                  fetch(
+                                      base + "service.bat",
+                                      1048576
+                                  )
+                              );
+                          } catch (IOException ignored) {
+                          }
+
+                          if (alt == null && service == null) {
+                              throw new IOException(
+                                  "Файлы недоступны. "
+                                  + "Проверьте сеть и состав релиза."
+                              );
+                          }
+
+                          final String finalAlt = alt;
+                          final String finalService = service;
+
+                          runOnUiThread(() -> {
+                              if (isDestroyed()) return;
+
+                              save();
+
+                              SharedPreferences.Editor change =
+                                  prefs.edit();
+
+                              if (finalAlt != null) {
+                                  String old =
+                                      prefs.getString("alt14","");
+
+                                  if (!old.isEmpty()) {
+                                      change.putString(
+                                          "backup_alt14",old
+                                      );
+                                  }
+
+                                  change.putString(
+                                      "alt14",finalAlt
+                                  );
+                              }
+
+                              if (finalService != null) {
+                                  String old =
+                                      prefs.getString("service","");
+
+                                  if (!old.isEmpty()) {
+                                      change.putString(
+                                          "backup_service",old
+                                      );
+                                  }
+
+                                  change.putString(
+                                      "service",finalService
+                                  );
+                              }
+
+                              change.putString("version",tag);
+                              change.apply();
+
+                              version.setText(
+                                  "Версия Flowseal: " + tag
+                              );
+
+                              editor.setText(
+                                  prefs.getString(current,"")
+                              );
+
+                              status.setText(
+                                  "ALT14: "
+                                  + (finalAlt == null
+                                      ? "не загружен"
+                                      : "загружен")
+                                  + "\nservice.bat: "
+                                  + (finalService == null
+                                      ? "не загружен"
+                                      : "загружен")
+                              );
+
+                              message("Загрузка завершена");
+                          });
+
+                      } catch (Exception e) {
+                          updateStatus(
+                              "Ошибка загрузки: "
+                              + e.getMessage()
+                          );
+                      }
+                  });
               }
 
-              private byte[] readLimited(InputStream in, int max)
-                  throws IOException {
+              private byte[] fetch(
+                  String address,
+                  int limit
+              ) throws IOException {
 
-                  ByteArrayOutputStream out =
-                      new ByteArrayOutputStream();
+                  HttpURLConnection connection =
+                      (HttpURLConnection)
+                      new URL(address).openConnection();
 
-                  byte[] b = new byte[8192];
-                  int n;
+                  connection.setConnectTimeout(15000);
+                  connection.setReadTimeout(25000);
 
-                  while ((n = in.read(b)) != -1) {
-                      if (out.size() + n > max) {
-                          throw new IOException("Превышен размер файла");
+                  connection.setRequestProperty(
+                      "User-Agent",
+                      "Zapp-Android-0.2"
+                  );
+
+                  try {
+                      int code = connection.getResponseCode();
+
+                      if (code != 200) {
+                          throw new IOException(
+                              "HTTP " + code
+                          );
                       }
-                      out.write(b, 0, n);
-                  }
 
-                  return out.toByteArray();
+                      try (
+                          InputStream in =
+                              connection.getInputStream();
+
+                          ByteArrayOutputStream out =
+                              new ByteArrayOutputStream()
+                      ) {
+                          byte[] buffer = new byte[8192];
+
+                          int n;
+
+                          while ((n = in.read(buffer)) != -1) {
+                              if (out.size() + n > limit) {
+                                  throw new IOException(
+                                      "Файл слишком большой"
+                                  );
+                              }
+
+                              out.write(buffer,0,n);
+                          }
+
+                          return out.toByteArray();
+                      }
+
+                  } finally {
+                      connection.disconnect();
+                  }
               }
 
               private String decode(byte[] bytes) {
                   try {
-                      return StandardCharsets.UTF_8.newDecoder()
-                          .decode(java.nio.ByteBuffer.wrap(bytes))
+                      return StandardCharsets.UTF_8
+                          .newDecoder()
+                          .decode(ByteBuffer.wrap(bytes))
                           .toString();
-                  } catch (Exception error) {
+
+                  } catch (Exception e) {
                       return new String(
                           bytes,
                           Charset.forName("windows-1251")
@@ -629,104 +829,229 @@ jobs:
                   }
               }
 
-              private void showStatus(String message) {
+              private void openTelegram() {
+                  try {
+                      String value =
+                          telegram.getText().toString().trim();
+
+                      Uri uri = Uri.parse(value);
+
+                      boolean https =
+                          "https".equalsIgnoreCase(
+                              uri.getScheme()
+                          )
+                          && "t.me".equalsIgnoreCase(
+                              uri.getHost()
+                          )
+                          && uri.getUserInfo() == null
+                          && uri.getPort() == -1
+                          && (
+                              "/proxy".equals(uri.getPath())
+                              || "/socks".equals(uri.getPath())
+                          );
+
+                      boolean tg =
+                          "tg".equalsIgnoreCase(
+                              uri.getScheme()
+                          )
+                          && (
+                              "proxy".equalsIgnoreCase(
+                                  uri.getHost()
+                              )
+                              || "socks".equalsIgnoreCase(
+                                  uri.getHost()
+                              )
+                          );
+
+                      if (!https && !tg) {
+                          message(
+                              "Вставьте корректную ссылку Telegram"
+                          );
+                          return;
+                      }
+
+                      String server =
+                          uri.getQueryParameter("server");
+
+                      String port =
+                          uri.getQueryParameter("port");
+
+                      if (server == null
+                          || server.trim().isEmpty()
+                          || port == null) {
+
+                          message("Не указан сервер или порт");
+                          return;
+                      }
+
+                      int number = Integer.parseInt(port);
+
+                      if (number < 1 || number > 65535) {
+                          message("Неверный порт");
+                          return;
+                      }
+
+                      Intent intent = new Intent(
+                          Intent.ACTION_VIEW,
+                          uri
+                      );
+
+                      intent.setPackage(
+                          "org.telegram.messenger"
+                      );
+
+                      startActivity(intent);
+
+                      telegram.setText("");
+
+                  } catch (
+                      android.content.ActivityNotFoundException e
+                  ) {
+                      message("Официальный Telegram не найден");
+
+                  } catch (Exception e) {
+                      message("Ошибка формата ссылки");
+                  }
+              }
+
+              private void updateStatus(String value) {
                   runOnUiThread(() -> {
-                      if (!isFinishing() && !isDestroyed()) {
-                          status.setText(message);
+                      if (!isDestroyed()) {
+                          status.setText(value);
                       }
                   });
               }
 
               private int dp(int value) {
                   return Math.round(
-                      value * getResources()
+                      value
+                      * getResources()
                           .getDisplayMetrics().density
                   );
               }
 
-              private GradientDrawable rounded(int color) {
-                  GradientDrawable d = new GradientDrawable();
-                  d.setColor(color);
-                  d.setCornerRadius(dp(17));
-                  return d;
+              private GradientDrawable background(
+                  int color,
+                  int radius
+              ) {
+                  GradientDrawable shape =
+                      new GradientDrawable();
+
+                  shape.setColor(color);
+                  shape.setCornerRadius(dp(radius));
+
+                  return shape;
               }
 
-              private TextView text(String value, int size, int color) {
+              private TextView text(
+                  String value,
+                  int size,
+                  int color
+              ) {
                   TextView t = new TextView(this);
 
                   t.setText(value);
-                  t.setTextColor(color);
                   t.setTextSize(size);
-                  t.setPadding(dp(4), dp(6), dp(4), dp(6));
+                  t.setTextColor(color);
 
-                  root.addView(t);
+                  t.setPadding(
+                      dp(5),dp(6),dp(5),dp(6)
+                  );
+
+                  root.addView(
+                      t,
+                      new LinearLayout.LayoutParams(-1,-2)
+                  );
+
                   return t;
               }
 
-              private void title(String value, int size, int color) {
-                  TextView t = text(value, size, color);
-                  t.setTypeface(Typeface.DEFAULT_BOLD);
+              private void title(String value,int size) {
+                  TextView t = text(
+                      value,size,WHITE
+                  );
+
+                  t.setTypeface(
+                      Typeface.DEFAULT_BOLD
+                  );
               }
 
               private void button(
                   String label,
-                  View.OnClickListener action
+                  View.OnClickListener listener
               ) {
                   Button b = new Button(this);
+
+                  b.setAllCaps(false);
                   b.setText(label);
                   b.setTextSize(15);
-                  b.setAllCaps(false);
-                  b.setTextColor(Color.WHITE);
-                  b.setBackground(rounded(PURPLE));
-                  b.setOnClickListener(action);
+                  b.setTextColor(WHITE);
+
+                  b.setBackground(
+                      background(PURPLE,18)
+                  );
+
+                  b.setOnClickListener(listener);
 
                   LinearLayout.LayoutParams params =
                       new LinearLayout.LayoutParams(
-                          -1, dp(56)
+                          -1,dp(58)
                       );
 
-                  params.setMargins(0, dp(6), 0, dp(6));
-                  root.addView(b, params);
+                  params.setMargins(
+                      0,dp(6),0,dp(6)
+                  );
+
+                  root.addView(b,params);
               }
 
               private EditText input(String hint) {
-                  EditText field = new EditText(this);
+                  EditText e = new EditText(this);
 
-                  field.setHint(hint);
-                  field.setHintTextColor(MUTED);
-                  field.setTextColor(Color.WHITE);
-                  field.setTextSize(15);
-                  field.setBackground(rounded(CARD));
+                  e.setHint(hint);
+                  e.setHintTextColor(GREY);
+                  e.setTextColor(WHITE);
+                  e.setTextSize(15);
 
-                  field.setPadding(
-                      dp(14), dp(14), dp(14), dp(14)
+                  e.setBackground(
+                      background(CARD,18)
                   );
 
-                  LinearLayout.LayoutParams params =
-                      new LinearLayout.LayoutParams(-1, -2);
+                  e.setPadding(
+                      dp(16),dp(16),dp(16),dp(16)
+                  );
 
-                  params.setMargins(0, dp(8), 0, dp(8));
+                  LinearLayout.LayoutParams p =
+                      new LinearLayout.LayoutParams(
+                          -1,-2
+                      );
 
-                  root.addView(field, params);
+                  p.setMargins(
+                      0,dp(8),0,dp(8)
+                  );
 
-                  return field;
+                  root.addView(e,p);
+
+                  return e;
               }
 
-              private void space(int height) {
-                  root.addView(new View(this), -1, dp(height));
+              private void gap(int height) {
+                  root.addView(
+                      new View(this),
+                      -1,dp(height)
+                  );
               }
 
-              private void toast(String message) {
+              private void message(String value) {
                   Toast.makeText(
-                      this, message, Toast.LENGTH_SHORT
+                      this,value,Toast.LENGTH_SHORT
                   ).show();
               }
 
               @Override
               protected void onPause() {
                   super.onPause();
-
-                  if (editor != null) saveEditor();
+                  save();
               }
 
               @Override
@@ -737,16 +1062,39 @@ jobs:
           }
           EOF
 
-      - name: Build Zapp APK
-        run: gradle assembleDebug --no-daemon --stacktrace
-
-      - name: Rename APK
+      - name: Verify project
+        shell: bash
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk Zapp-v0.1.apk
+          java -version
+          gradle --version
 
-      - name: Upload APK
+          test -f app/build.gradle
+          test -f app/src/main/AndroidManifest.xml
+          test -f app/src/main/java/com/zapp/mobile/MainActivity.java
+
+          echo "Project files created successfully"
+
+      - name: Compile Zapp APK
+        shell: bash
+        run: |
+          gradle :app:assembleDebug \
+            --no-daemon \
+            --stacktrace \
+            --console=plain
+
+      - name: Prepare APK
+        shell: bash
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Zapp-v0.2.apk
+          ls -lh Zapp-v0.2.apk
+          sha256sum Zapp-v0.2.apk > SHA256.txt
+
+      - name: Upload Zapp APK
         uses: actions/upload-artifact@v4
         with:
-          name: Zapp-Android-16
-          path: Zapp-v0.1.apk
+          name: Zapp-v0.2-Android
+          path: |
+            Zapp-v0.2.apk
+            SHA256.txt
+          if-no-files-found: error
           retention-days: 30
