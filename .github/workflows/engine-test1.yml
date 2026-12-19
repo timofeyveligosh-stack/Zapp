@@ -1,0 +1,897 @@
+name: Zapp v0.3 Engine Test APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/engine-test.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Check Android SDK
+        shell: bash
+        run: |
+          set -e
+
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          MANAGER="$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager \
+            | sort -V | tail -n 1)"
+
+          test -n "$MANAGER"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          if [ ! -f "$SDK/platforms/android-36/android.jar" ]; then
+            "$MANAGER" "platforms;android-36"
+          fi
+
+          if [ ! -d "$SDK/build-tools/35.0.0" ]; then
+            "$MANAGER" "build-tools;35.0.0"
+          fi
+
+          echo "Android SDK ready"
+
+      - name: Download compiled SpoofDPI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RUN_ID="$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow spoofdpi.yml \
+            --branch main \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty')"
+
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::No successful SpoofDPI build found"
+            exit 1
+          fi
+
+          echo "Downloading engine from run $RUN_ID"
+
+          mkdir -p engine
+
+          gh run download "$RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name Zapp-v0.3-SpoofDPI-ARM64 \
+            --dir engine
+
+          cd engine
+
+          test -s spoofdpi-arm64
+          test -s version.txt
+
+          VERSION="$(tr -d '\r\n' < version.txt)"
+
+          if [ "$VERSION" != "v1.8.2" ]; then
+            echo "::error::Unexpected engine version: $VERSION"
+            exit 1
+          fi
+
+          EXPECTED="$(awk 'NR==1 {print $1}' SHA256.txt)"
+          ACTUAL="$(sha256sum spoofdpi-arm64 | awk '{print $1}')"
+
+          test "$EXPECTED" = "$ACTUAL"
+
+          file spoofdpi-arm64
+
+          readelf -h spoofdpi-arm64 | grep AArch64
+
+          ls -lh spoofdpi-arm64
+
+          echo "Engine verified"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+          cache-disabled: true
+
+      - name: Create Android project
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p app/src/main/java/com/zapp/enginetest
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          mkdir -p app/src/main/res/values
+
+          cp engine/spoofdpi-arm64 \
+            app/src/main/jniLibs/arm64-v8a/libspoofdpi.so
+
+          chmod 755 \
+            app/src/main/jniLibs/arm64-v8a/libspoofdpi.so
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "ZappEngineTest"
+          include ":app"
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.11.1' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          org.gradle.daemon=false
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.zapp.enginetest'
+              compileSdk 36
+
+              defaultConfig {
+                  applicationId 'com.zapp.enginetest'
+                  minSdk 26
+                  targetSdk 36
+                  versionCode 3
+                  versionName '0.3-test'
+
+                  ndk {
+                      abiFilters 'arm64-v8a'
+                  }
+              }
+
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                      keepDebugSymbols += ['**/libspoofdpi.so']
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+              <style
+                  name="AppTheme"
+                  parent="@android:style/Theme.Material.NoActionBar">
+
+                  <item name="android:windowBackground">#0C0A15</item>
+                  <item name="android:colorAccent">#A47AFF</item>
+                  <item name="android:fontFamily">sans-serif</item>
+                  <item name="android:windowLightStatusBar">false</item>
+
+              </style>
+          </resources>
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:label="Zapp Engine Test"
+                  android:allowBackup="false"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+
+                  </activity>
+
+              </application>
+          </manifest>
+          EOF
+
+      - name: Create engine diagnostic application
+        shell: bash
+        run: |
+          cat > app/src/main/java/com/zapp/enginetest/MainActivity.java <<'EOF'
+          package com.zapp.enginetest;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.os.Build;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.Gravity;
+          import android.view.WindowInsets;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.content.ClipboardManager;
+          import android.content.ClipData;
+          import android.widget.Toast;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Arrays;
+          import java.util.Locale;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
+
+          public class MainActivity extends Activity {
+
+              private final int BG =
+                  Color.parseColor("#0C0A15");
+
+              private final int CARD =
+                  Color.parseColor("#211A32");
+
+              private final int PURPLE =
+                  Color.parseColor("#8256ED");
+
+              private final int LIGHT =
+                  Color.parseColor("#CBB5FF");
+
+              private final int GREEN =
+                  Color.parseColor("#65E7AB");
+
+              private final int RED =
+                  Color.parseColor("#FF808E");
+
+              private final int GREY =
+                  Color.parseColor("#ADA5C3");
+
+              private LinearLayout root;
+
+              private TextView status;
+              private TextView log;
+
+              private Button testButton;
+
+              private final ExecutorService worker =
+                  Executors.newSingleThreadExecutor();
+
+              private volatile Process running;
+
+              private File engine;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(BG);
+                  scroll.setFillViewport(true);
+
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+
+                  root.setPadding(
+                      dp(22),dp(28),dp(22),dp(40)
+                  );
+
+                  scroll.addView(root);
+
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      scroll.setOnApplyWindowInsetsListener(
+                          (v,insets) -> {
+
+                              android.graphics.Insets b =
+                                  insets.getInsets(
+                                      WindowInsets.Type.systemBars()
+                                      | WindowInsets.Type.displayCutout()
+                                  );
+
+                              v.setPadding(
+                                  b.left,b.top,b.right,b.bottom
+                              );
+
+                              return insets;
+                          }
+                      );
+                  }
+
+                  setContentView(scroll);
+
+                  engine = new File(
+                      getApplicationInfo().nativeLibraryDir,
+                      "libspoofdpi.so"
+                  );
+
+                  heading("⚡ Zapp",36);
+
+                  text(
+                      "ENGINE TEST  •  0.3",
+                      14,LIGHT
+                  );
+
+                  gap(22);
+
+                  TextView logo = text(
+                      "⚡",60,LIGHT
+                  );
+
+                  logo.setGravity(Gravity.CENTER);
+
+                  logo.setBackground(
+                      shape(CARD,32)
+                  );
+
+                  logo.setPadding(
+                      0,dp(30),0,dp(30)
+                  );
+
+                  gap(14);
+
+                  status = text(
+                      "Ожидание проверки",
+                      20,LIGHT
+                  );
+
+                  status.setGravity(Gravity.CENTER);
+
+                  gap(22);
+
+                  heading("Устройство",23);
+
+                  text(
+                      "Модель: "
+                      + Build.MANUFACTURER
+                      + " "
+                      + Build.MODEL,
+                      16,GREY
+                  );
+
+                  text(
+                      "Android: "
+                      + Build.VERSION.RELEASE,
+                      16,GREY
+                  );
+
+                  text(
+                      "Архитектура: "
+                      + Arrays.toString(
+                          Build.SUPPORTED_ABIS
+                      ),
+                      15,GREY
+                  );
+
+                  gap(18);
+
+                  heading("Сетевой движок",23);
+
+                  text(
+                      "SpoofDPI v1.8.2",
+                      18,LIGHT
+                  );
+
+                  text(
+                      "Файл внутри приложения: "
+                      + (engine.isFile()
+                          ? "найден"
+                          : "не найден"),
+                      16,
+                      engine.isFile() ? GREEN : RED
+                  );
+
+                  text(
+                      "Размер: "
+                      + String.format(
+                          Locale.US,
+                          "%.2f",
+                          engine.length() / 1048576.0
+                      )
+                      + " МБ",
+                      16,GREY
+                  );
+
+                  text(
+                      "Разрешение на запуск: "
+                      + (engine.canExecute()
+                          ? "есть"
+                          : "отсутствует"),
+                      16,
+                      engine.canExecute()
+                          ? GREEN : RED
+                  );
+
+                  gap(16);
+
+                  testButton = button(
+                      "▶ Проверить запуск движка"
+                  );
+
+                  testButton.setOnClickListener(
+                      v -> runTest()
+                  );
+
+                  gap(18);
+
+                  heading("Журнал проверки",22);
+
+                  log = text(
+                      "Нажмите кнопку проверки.",
+                      14,LIGHT
+                  );
+
+                  log.setTypeface(Typeface.MONOSPACE);
+
+                  log.setTextIsSelectable(true);
+
+                  log.setBackground(
+                      shape(CARD,18)
+                  );
+
+                  log.setPadding(
+                      dp(14),dp(16),dp(14),dp(16)
+                  );
+
+                  gap(12);
+
+                  Button copy = button(
+                      "Скопировать журнал"
+                  );
+
+                  copy.setOnClickListener(v -> {
+
+                      ClipboardManager cm =
+                          (ClipboardManager)
+                          getSystemService(
+                              CLIPBOARD_SERVICE
+                          );
+
+                      cm.setPrimaryClip(
+                          ClipData.newPlainText(
+                              "Zapp diagnostic",
+                              log.getText()
+                          )
+                      );
+
+                      Toast.makeText(
+                          this,
+                          "Журнал скопирован",
+                          Toast.LENGTH_SHORT
+                      ).show();
+
+                  });
+
+                  gap(20);
+
+                  text(
+                      "Диагностическая версия. "
+                      + "Не создаёт VPN-подключение "
+                      + "и не изменяет сетевой трафик.",
+                      14,GREY
+                  );
+              }
+
+              private void runTest() {
+
+                  testButton.setEnabled(false);
+
+                  status.setText("Проверка…");
+                  status.setTextColor(LIGHT);
+
+                  log.setText("Запуск диагностики…");
+
+                  worker.execute(() -> {
+
+                      StringBuilder report =
+                          new StringBuilder();
+
+                      boolean success = false;
+
+                      File output = new File(
+                          getCacheDir(),
+                          "engine-test.log"
+                      );
+
+                      try {
+
+                          report.append(
+                              "Zapp Engine Test 0.3\n\n"
+                          );
+
+                          report.append(
+                              "Android: "
+                              + Build.VERSION.RELEASE
+                              + "\n"
+                          );
+
+                          report.append(
+                              "Model: "
+                              + Build.MODEL
+                              + "\n\n"
+                          );
+
+                          report.append(
+                              "File: "
+                              + engine.isFile()
+                              + "\n"
+                          );
+
+                          report.append(
+                              "Executable: "
+                              + engine.canExecute()
+                              + "\n"
+                          );
+
+                          report.append(
+                              "Size: "
+                              + engine.length()
+                              + " bytes\n\n"
+                          );
+
+                          if (!engine.isFile()) {
+                              throw new Exception(
+                                  "Файл движка не найден"
+                              );
+                          }
+
+                          if (!engine.canExecute()) {
+                              throw new Exception(
+                                  "Android не разрешает запуск файла"
+                              );
+                          }
+
+                          ProcessBuilder pb =
+                              new ProcessBuilder(
+                                  engine.getAbsolutePath(),
+                                  "--help"
+                              );
+
+                          pb.directory(getCacheDir());
+
+                          pb.redirectErrorStream(true);
+
+                          pb.redirectOutput(output);
+
+                          running = pb.start();
+
+                          report.append(
+                              "Process started: YES\n"
+                          );
+
+                          boolean finished =
+                              running.waitFor(
+                                  10,
+                                  TimeUnit.SECONDS
+                              );
+
+                          if (!finished) {
+
+                              running.destroyForcibly();
+
+                              running.waitFor(
+                                  2,
+                                  TimeUnit.SECONDS
+                              );
+
+                              report.append(
+                                  "Timeout after 10 seconds\n"
+                              );
+
+                          } else {
+
+                              int code =
+                                  running.exitValue();
+
+                              report.append(
+                                  "Exit code: "
+                                  + code
+                                  + "\n"
+                              );
+
+                              String result =
+                                  readOutput(output);
+
+                              report.append(
+                                  "\nEngine output:\n"
+                              );
+
+                              report.append(result);
+
+                              success =
+                                  code == 0
+                                  && !result.trim().isEmpty()
+                                  && result.toLowerCase(
+                                      Locale.ROOT
+                                  ).contains("spoofdpi");
+                          }
+
+                      } catch (Exception e) {
+
+                          report.append(
+                              "\nERROR:\n"
+                          );
+
+                          report.append(
+                              e.getClass().getSimpleName()
+                              + ": "
+                              + e.getMessage()
+                          );
+
+                      } finally {
+
+                          Process p = running;
+
+                          if (p != null && p.isAlive()) {
+                              p.destroyForcibly();
+                          }
+
+                          running = null;
+
+                          if (output.exists()) {
+                              output.delete();
+                          }
+                      }
+
+                      final boolean ok = success;
+
+                      final String result =
+                          report.toString();
+
+                      runOnUiThread(() -> {
+
+                          if (isDestroyed()) return;
+
+                          status.setText(
+                              ok
+                              ? "Движок запустился!"
+                              : "Проверьте журнал запуска"
+                          );
+
+                          status.setTextColor(
+                              ok ? GREEN : RED
+                          );
+
+                          log.setText(result);
+
+                          testButton.setEnabled(true);
+
+                      });
+
+                  });
+              }
+
+              private String readOutput(
+                  File source
+              ) throws Exception {
+
+                  if (!source.isFile()) {
+                      return "";
+                  }
+
+                  try (
+                      FileInputStream in =
+                          new FileInputStream(source);
+
+                      ByteArrayOutputStream out =
+                          new ByteArrayOutputStream()
+                  ) {
+
+                      byte[] buffer =
+                          new byte[4096];
+
+                      int n;
+
+                      while (
+                          out.size() < 32768
+                          && (n = in.read(
+                              buffer,
+                              0,
+                              Math.min(
+                                  buffer.length,
+                                  32768 - out.size()
+                              )
+                          )) != -1
+                      ) {
+                          out.write(buffer,0,n);
+                      }
+
+                      return new String(
+                          out.toByteArray(),
+                          StandardCharsets.UTF_8
+                      );
+                  }
+              }
+
+              private int dp(int value) {
+
+                  return Math.round(
+                      value
+                      * getResources()
+                          .getDisplayMetrics().density
+                  );
+              }
+
+              private GradientDrawable shape(
+                  int color,
+                  int radius
+              ) {
+
+                  GradientDrawable d =
+                      new GradientDrawable();
+
+                  d.setColor(color);
+                  d.setCornerRadius(dp(radius));
+
+                  return d;
+              }
+
+              private TextView text(
+                  String value,
+                  int size,
+                  int color
+              ) {
+
+                  TextView t = new TextView(this);
+
+                  t.setText(value);
+                  t.setTextSize(size);
+                  t.setTextColor(color);
+
+                  t.setPadding(
+                      dp(4),dp(6),dp(4),dp(6)
+                  );
+
+                  root.addView(
+                      t,
+                      new LinearLayout.LayoutParams(
+                          -1,-2
+                      )
+                  );
+
+                  return t;
+              }
+
+              private void heading(
+                  String value,
+                  int size
+              ) {
+
+                  TextView t = text(
+                      value,size,Color.WHITE
+                  );
+
+                  t.setTypeface(
+                      Typeface.DEFAULT_BOLD
+                  );
+              }
+
+              private Button button(String value) {
+
+                  Button b = new Button(this);
+
+                  b.setText(value);
+                  b.setTextSize(16);
+                  b.setAllCaps(false);
+                  b.setTextColor(Color.WHITE);
+
+                  b.setBackground(
+                      shape(PURPLE,20)
+                  );
+
+                  LinearLayout.LayoutParams params =
+                      new LinearLayout.LayoutParams(
+                          -1,dp(64)
+                      );
+
+                  params.setMargins(
+                      0,dp(6),0,dp(6)
+                  );
+
+                  root.addView(b,params);
+
+                  return b;
+              }
+
+              private void gap(int height) {
+
+                  root.addView(
+                      new android.view.View(this),
+                      -1,
+                      dp(height)
+                  );
+              }
+
+              @Override
+              protected void onDestroy() {
+
+                  Process p = running;
+
+                  if (p != null && p.isAlive()) {
+                      p.destroyForcibly();
+                  }
+
+                  worker.shutdownNow();
+
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+      - name: Build diagnostic APK
+        shell: bash
+        run: |
+          set -e
+
+          gradle :app:assembleDebug \
+            --no-daemon \
+            --console=plain \
+            --stacktrace
+
+      - name: Check engine inside APK
+        shell: bash
+        run: |
+          set -e
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          test -s "$APK"
+
+          unzip -l "$APK" | grep libspoofdpi.so
+
+          cp "$APK" Zapp-v0.3-Engine-Test.apk
+
+          sha256sum Zapp-v0.3-Engine-Test.apk \
+            > SHA256.txt
+
+          ls -lh Zapp-v0.3-Engine-Test.apk
+
+      - name: Upload Zapp Engine Test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zapp-v0.3-Engine-Test-APK
+          path: |
+            Zapp-v0.3-Engine-Test.apk
+            SHA256.txt
+          if-no-files-found: error
+          retention-days: 30
